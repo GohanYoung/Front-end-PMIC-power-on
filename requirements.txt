@@ -1,0 +1,5 @@
+# Requires Python 3.10+ with Tkinter.
+# Install: python -m pip install -r requirements.txt
+# Run from the project root: python gui\power_gui.py
+# The GUI is self-contained; no separate driver script is needed.
+pyserial==3.5
