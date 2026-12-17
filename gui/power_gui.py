@@ -1,31 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Standalone power supply sequence GUI.
-
-The power controller, background worker and window are contained in this file.
-
-This GUI is intentionally modeled after the provided stress-GUI structure:
-- Serial connection and phase controls on the left
-- Status banner on top
-- Live log + channel cards + trend chart on the right
-- Worker thread for serial/SCPI actions
-
-It focuses on PSU behavior only (no register-table writes).
-START initializes outputs without powering them on. Phase1, Phase2 and
-Phase3 run only on request, in order, and hold indefinitely after completion.
-Phase targets and protection timing are fixed; only serial settings are editable.
-STOP ramps VIN down to 12 V if above it, then ramps VCAP, VIN and VEXT
-to zero in order, switching each channel off after its zero-voltage ramp.
-Normal ramps and controlled power-down use 1 V steps at 1 s intervals;
-stability checks may extend each interval. Emergency OFF bypasses the ramp.
-Actual voltages are sampled on all channels every second throughout the
-sequence, independently of blocking ramps and their endpoint checks.
-Cards and curves display actual voltages only. Curves use channel colors,
-solid lines and circular sample nodes.
-Voltage grid lines use 1/2/5-based intervals with matching numeric labels.
-The full history since START is retained. Dense plots keep each pixel column's
-first, last, minimum and maximum samples without changing the recorded data.
-"""
+"""Serial GUI for phased PSU control, current monitoring and voltage plotting."""
 
 from __future__ import annotations
 
@@ -67,6 +42,7 @@ class PowerController:
         self.current_channel = None
         self.hw_ovp_supported = False
         self._lock = threading.RLock()
+        self._last_voltage_set = {}
 
     # ==================================================
     # Connection
@@ -184,13 +160,13 @@ class PowerController:
     def _output_on(self, channel):
         with self._lock:
             self.select_channel(channel)
-            self.write("OUTP ON")
+            self.write("CHAN:OUTP ON")
             self._check_error()
 
     def output_off(self, channel):
         with self._lock:
             self.select_channel(channel)
-            self.write("OUTP OFF")
+            self.write("CHAN:OUTP OFF")
             self._check_error()
 
     def initialize_outputs(self):
@@ -224,6 +200,7 @@ class PowerController:
         with self._lock:
             self.select_channel(channel)
             self.write(f"VOLT {voltage}")
+            self._last_voltage_set[channel] = time.monotonic()
             self._check_error()
             actual = float(self.query("VOLT?"))
         if abs(actual - voltage) > 0.05:
@@ -238,18 +215,6 @@ class PowerController:
             return float(self.query("VOLT?"))
 
     # ==================================================
-    # Current
-    # ==================================================
-
-    def _set_current(self, channel, current):
-        if current <= 0 or current > 5.0:
-            raise ValueError(f"Current {current}A out of range (0 ~ 5A)")
-        with self._lock:
-            self.select_channel(channel)
-            self.write(f"CURR {current}")
-            self._check_error()
-
-    # ==================================================
     # Measurement
     # ==================================================
 
@@ -257,6 +222,25 @@ class PowerController:
         with self._lock:
             self.select_channel(channel)
             return float(self.query("MEAS:VOLT?"))
+
+    def measure_currents(self):
+        """Return measured output currents for CH1, CH2 and CH3 in amperes."""
+        with self._lock:
+            response = self.query("MEAS:CURR:ALL?")
+        values = [value.strip() for value in response.split(",")]
+        if len(values) != 3:
+            raise RuntimeError(
+                f"Invalid current measurement response: expected 3 values, got {response!r}"
+            )
+        try:
+            currents = [float(value) for value in values]
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Invalid current measurement response: {response!r}"
+            ) from exc
+        if not all(math.isfinite(current) for current in currents):
+            raise RuntimeError(f"Non-finite current measurement response: {response!r}")
+        return dict(zip((self.CH_VIN, self.CH_VCAP, self.CH_VEXT), currents))
 
     # ==================================================
     # Wait / Ramp
@@ -336,6 +320,15 @@ class PowerController:
                (direction < 0 and v <= target):
                 v = target
             with self._lock:
+                previous_step = self._last_voltage_set.get(channel)
+            if previous_step is not None:
+                remain = step_interval - (time.monotonic() - previous_step)
+                if remain > 0:
+                    if stop_event is None:
+                        time.sleep(remain)
+                    elif stop_event.wait(remain):
+                        raise InterruptedError("Voltage ramp stopped by user")
+            with self._lock:
                 if stop_event is not None and stop_event.is_set():
                     raise InterruptedError("Voltage ramp stopped by user")
                 t_step = time.monotonic()
@@ -354,51 +347,12 @@ class PowerController:
                 break
         return self.measure_voltage(channel)
 
-    def parallel_ramp(self, tasks, step=1.0, stable_time=0.3, step_interval=1.0,
-                      ensure_output=True, stop_event: threading.Event | None = None):
-        """tasks: list of (label, channel, target, reset_before)"""
-        errors = {}
-        threads = []
-
-        def _worker(label, channel, target, reset_before):
-            try:
-                print(f"  [PSU] {label} (CH{channel}) -> {target}V ...")
-                self.ramp_voltage(channel, target, reset_before=reset_before,
-                                  step=step, stable_time=stable_time,
-                                  step_interval=step_interval,
-                                  ensure_output=ensure_output, stop_event=stop_event)
-                print(f"  [PSU] {label} = {target}V OK")
-            except Exception as e:
-                errors[label] = e
-                if stop_event is not None:
-                    stop_event.set()
-                print(f"  [PSU] {label} FAILED: {e}")
-
-        for label, ch, target, reset_before in tasks:
-            t = threading.Thread(target=_worker,
-                                 args=(label, ch, target, reset_before))
-            threads.append(t)
-
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-
-        if errors:
-            if all(isinstance(error, InterruptedError) for error in errors.values()):
-                raise InterruptedError("Parallel voltage ramp stopped by user")
-            raise RuntimeError(f"Parallel ramp failed: {errors}")
-
     # ==================================================
     # Protection
     # ==================================================
 
     def configure_protection(self):
         self._clear_error_queue()
-
-        self._set_current(self.CH_VIN, 3.0)
-        self._set_current(self.CH_VCAP, 3.0)
-        self._set_current(self.CH_VEXT, 1.0)
 
         ovp_vin = self.VIN_MAX + 1.0
         ovp_vcap = self.VCAP_MAX + 1.0
@@ -419,15 +373,13 @@ class PowerController:
 
         if ovp_ok:
             print(
-                f"[PSU] Protection: HW OVP enabled "
-                f"VIN={ovp_vin}V VCAP={ovp_vcap}V VEXT={ovp_vext}V | "
-                f"OCP VIN=3A VCAP=3A VEXT=1A"
+                f"[PSU] OVP thresholds attempted (not verified): "
+                f"VIN={ovp_vin}V VCAP={ovp_vcap}V VEXT={ovp_vext}V"
             )
         else:
             print(
-                f"[PSU] Protection: SW limits only "
-                f"VIN≤{self.VIN_MAX}V VCAP≤{self.VCAP_MAX}V VEXT≤{self.VEXT_MAX}V | "
-                f"OCP VIN=3A VCAP=3A VEXT=1A"
+                f"[PSU] Hardware OVP not verified; software voltage setpoint limits: "
+                f"VIN≤{self.VIN_MAX}V VCAP≤{self.VCAP_MAX}V VEXT≤{self.VEXT_MAX}V"
             )
 
 
@@ -440,6 +392,12 @@ CH_LABEL = {
 RAMP_STEP_V = 1.0
 RAMP_STEP_INTERVAL_S = 1.0
 MONITOR_INTERVAL_S = 1.0
+CURRENT_MONITOR_INTERVAL_S = 0.1
+CURRENT_TRIP_A = {
+    PowerController.CH_VIN: 3.0,
+    PowerController.CH_VCAP: 3.0,
+    PowerController.CH_VEXT: 1.0,
+}
 
 
 class PowerWorker:
@@ -454,6 +412,8 @@ class PowerWorker:
         self.phase_q = queue.Queue()
 
         self.stop_event = threading.Event()
+        self.emergency_event = threading.Event()
+        self.retry_powerdown = threading.Event()
         self._monitor_stop = threading.Event()
         self._monitor_thread: threading.Thread | None = None
         self._monitor_error: Exception | None = None
@@ -473,7 +433,7 @@ class PowerWorker:
 
     def _check_stop(self, stage_name):
         if self._monitor_error is not None:
-            raise RuntimeError(f"Voltage monitoring failed: {self._monitor_error}") from self._monitor_error
+            raise RuntimeError(f"Monitoring failed: {self._monitor_error}") from self._monitor_error
         if self.stop_event.is_set():
             raise InterruptedError(f"Stopped by user during {stage_name}")
 
@@ -491,14 +451,19 @@ class PowerWorker:
         ident = self.psu.identify()
         self.log(f"Connected: {ident}", "ok")
         self.psu.configure_protection()
-        self.log("Protection configured", "ok")
+        self.log(
+            "No custom current limits applied; *RST leaves PSU current limits at MAX. "
+            "Software trip thresholds: VIN/VCAP >3A, VEXT >1A "
+            "(best effort; no 100ms guarantee).",
+            "warn",
+        )
         self.psu.initialize_outputs()
         for channel in CH_LABEL:
             self._set_target(channel, 0.0)
         self.log("Outputs OFF, setpoints 0V; waiting for Phase1", "ok")
 
     def _start_monitoring(self):
-        self._monitor_thread = threading.Thread(target=self._monitor_voltages, daemon=True)
+        self._monitor_thread = threading.Thread(target=self._monitor_outputs, daemon=True)
         self._monitor_thread.start()
 
     def _stop_monitoring(self):
@@ -506,25 +471,58 @@ class PowerWorker:
         if self._monitor_thread is not None:
             self._monitor_thread.join()
 
-    def _monitor_voltages(self):
-        next_sample = time.monotonic()
+    def _monitor_outputs(self):
+        next_current_sample = time.monotonic()
+        next_voltage_sample = next_current_sample
         try:
             while not self._monitor_stop.is_set():
-                for channel in CH_LABEL:
-                    if self._monitor_stop.is_set():
-                        return
-                    # During ramps, the driver checks each step; GUI targets
-                    # still describe the previous completed phase.
-                    self._measure_and_publish(channel, check_alarm=False)
-                next_sample += MONITOR_INTERVAL_S
-                remaining = next_sample - time.monotonic()
-                if remaining < 0:
+                if self.emergency_event.is_set():
+                    return
+                try:
+                    currents = self.psu.measure_currents()
+                except Exception as exc:
+                    self._monitor_error = exc
                     self.log(
-                        "Voltage sampling exceeded 1s; check PSU response time.",
-                        "warn",
+                        f"Current monitoring failed: {exc}; requesting emergency output OFF.",
+                        "error",
                     )
-                    next_sample = time.monotonic()
-                self._monitor_stop.wait(max(0.0, remaining))
+                    self.emergency_event.set()
+                    self.stop_event.set()
+                    return
+
+                current_stamp = time.time()
+                for channel, current in currents.items():
+                    self.data_q.put(("current", channel, current, current_stamp))
+                    threshold = CURRENT_TRIP_A[channel]
+                    if current > threshold:
+                        self.log(
+                            f"OVERCURRENT {CH_LABEL[channel]}: "
+                            f"{current:.3f}A > {threshold:.3f}A; requesting emergency output OFF.",
+                            "alarm",
+                        )
+                        self.data_q.put(
+                            ("overcurrent", channel, current, threshold, current_stamp)
+                        )
+                        self.emergency_event.set()
+                        self.stop_event.set()
+                        return
+
+                now = time.monotonic()
+                next_current_sample += CURRENT_MONITOR_INTERVAL_S
+                if now >= next_voltage_sample:
+                    for channel in CH_LABEL:
+                        if self._monitor_stop.is_set() or self.emergency_event.is_set():
+                            return
+                        # The ramp checks voltage at its own endpoint; the GUI
+                        # target still describes the previous completed phase.
+                        self._measure_and_publish(channel, check_alarm=False)
+                    next_voltage_sample = time.monotonic() + MONITOR_INTERVAL_S
+
+                remaining = min(next_current_sample, next_voltage_sample) - time.monotonic()
+                if remaining > 0:
+                    self._monitor_stop.wait(remaining)
+                else:
+                    next_current_sample = time.monotonic()
         except Exception as exc:
             self._monitor_error = exc
             self.log(f"Voltage monitoring failed: {exc}", "error")
@@ -612,6 +610,7 @@ class PowerWorker:
                     vin, self.cfg["vin_p2"], step=RAMP_STEP_V,
                     stable_time=self.cfg["stable_off"],
                     step_interval=RAMP_STEP_INTERVAL_S, ensure_output=False,
+                    stop_event=self.emergency_event,
                 )
                 self._set_target(vin, self.cfg["vin_p2"])
                 self._measure_and_publish(vin)
@@ -621,27 +620,64 @@ class PowerWorker:
                     channel, 0.0, step=RAMP_STEP_V,
                     stable_time=self.cfg["stable_off"],
                     step_interval=RAMP_STEP_INTERVAL_S, ensure_output=False,
+                    stop_event=self.emergency_event,
                 )
                 self._set_target(channel, 0.0)
                 self._measure_and_publish(channel)
+            for channel in CH_LABEL:
+                self.psu._wait_voltage(
+                    channel, 0.0, stable_time=self.cfg["stable_off"],
+                    overshoot_margin=PowerController.OVERSHOOT_DISABLED,
+                    stop_event=self.emergency_event,
+                )
+            for channel in CH_LABEL:
+                if self.emergency_event.is_set():
+                    raise InterruptedError("Emergency OFF requested")
                 self.psu.output_off(channel)
             self.log("All channel outputs OFF", "ok")
             return True
         except Exception as exc:
+            if self.emergency_event.is_set():
+                return False
             self.log(f"Controlled power-down failed: {exc}", "error")
-            self._stop_monitoring()
-            off_failed = False
-            for channel in CH_LABEL:
-                try:
-                    self.psu.output_off(channel)
-                except Exception as off_exc:
-                    off_failed = True
-                    self.log(f"Emergency OFF failed for {CH_LABEL[channel]}: {off_exc}", "error")
-            if off_failed:
-                self.log("Cannot confirm all outputs OFF. Check PSU manually.", "error")
-            else:
-                self.log("Emergency OFF acknowledged for all channels", "warn")
+            self.log("Outputs may still be ON. Check PSU and retry STOP.", "error")
             return False
+
+    def _emergency_poweroff(self):
+        self.state("EMERGENCY OFF", "#8b0000")
+        if self.psu is None or not self.psu.is_connected:
+            self.log("PSU disconnected; cannot confirm outputs OFF. Check manually.", "error")
+            return False
+        off_failed = False
+        for channel in CH_LABEL:
+            try:
+                self.psu.output_off(channel)
+            except Exception as exc:
+                off_failed = True
+                self.log(f"Emergency OFF failed for {CH_LABEL[channel]}: {exc}", "error")
+        if off_failed:
+            self.log("Cannot confirm all outputs OFF. Check PSU manually.", "error")
+            return False
+        self.log("Emergency OFF acknowledged for all channels; verify output voltages.", "warn")
+        return True
+
+    def _shutdown(self):
+        self.stop_event.set()
+        while True:
+            if self.emergency_event.is_set():
+                if self._emergency_poweroff():
+                    return False
+                self.emergency_event.clear()
+            elif self._safe_powerdown():
+                return True
+            if self.emergency_event.is_set():
+                continue
+            self.state("POWER DOWN FAILED", "#8b0000")
+            self.data_q.put(("powerdown_retry",))
+            while not self.emergency_event.is_set():
+                if self.retry_powerdown.wait(0.2):
+                    self.retry_powerdown.clear()
+                    break
 
     def _execute_phase(self, phase):
         self.state(f"POWER ON - PHASE{phase}", "#1f6feb")
@@ -701,18 +737,30 @@ class PowerWorker:
                 self._execute_phase(phase)
             self._wait_for_phase(None)
         except InterruptedError as exc:
-            if self._monitor_error is not None:
+            if self.emergency_event.is_set():
                 failed = True
-                self.log(f"ERROR: Voltage monitoring failed: {self._monitor_error}", "error")
+                if self._monitor_error is not None:
+                    self.log(
+                        f"ERROR: Monitoring failed ({self._monitor_error}); emergency OFF requested.",
+                        "error",
+                    )
+                else:
+                    self.log(f"ERROR: {exc}; emergency OFF requested.", "error")
+            elif self._monitor_error is not None:
+                failed = True
+                self.log(f"ERROR: Monitoring failed: {self._monitor_error}", "error")
             else:
                 self.log(str(exc), "warn")
         except Exception as exc:
             failed = True
             self.log(f"ERROR: {exc}", "error")
         finally:
-            if self.psu is not None:
-                if not self._safe_powerdown():
+            if self.psu is not None and self.psu.is_connected:
+                if not self._shutdown():
                     failed = True
+            elif self.psu is not None:
+                self.log("PSU disconnected; cannot confirm outputs OFF. Check manually.", "error")
+                failed = True
             self._stop_monitoring()
             try:
                 if self.psu is not None:
@@ -765,6 +813,10 @@ class PowerGuiApp(tk.Tk):
             PowerController.CH_VCAP: [],
             PowerController.CH_VEXT: [],
         }
+        self.card_values = {
+            channel: {"voltage": None, "current": None}
+            for channel in CH_LABEL
+        }
 
         self._build()
         self.after(100, self._poll)
@@ -799,8 +851,8 @@ class PowerGuiApp(tk.Tk):
         inner_window = canvas.create_window((0, 0), window=inner, anchor="nw")
         canvas.configure(yscrollcommand=scrollbar.set)
 
-        def _on_inner_configure(_event):
-            canvas.configure(scrollregion=canvas.bbox("all"))
+        def _on_inner_configure(event):
+            canvas.configure(scrollregion=(0, 0, event.width, event.height))
 
         def _on_canvas_configure(event):
             canvas.itemconfigure(inner_window, width=event.width)
@@ -992,7 +1044,7 @@ class PowerGuiApp(tk.Tk):
 
             label = tk.Label(
                 card,
-                text="Actual -- V",
+                text="V: -- V\nI: -- A",
                 bg=c["panel"],
                 fg=color,
                 font=("Consolas", 12, "bold"),
@@ -1029,7 +1081,7 @@ class PowerGuiApp(tk.Tk):
 
         self.canvas = tk.Canvas(chart_frame, bg="#0d1117", highlightthickness=0)
         self.canvas.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
-        self.canvas.bind("<Configure>", lambda _e: self._draw())
+        self.canvas.bind("<Configure>", self._on_canvas_resize)
 
     def _refresh_ports(self):
         if not SERIAL_PORT_ENUM_AVAILABLE:
@@ -1055,11 +1107,14 @@ class PowerGuiApp(tk.Tk):
             vin = psu.measure_voltage(PowerController.CH_VIN)
             vcap = psu.measure_voltage(PowerController.CH_VCAP)
             vext = psu.measure_voltage(PowerController.CH_VEXT)
+            currents = psu.measure_currents()
             messagebox.showinfo(
                 "Connection OK",
                 f"Instrument: {ident}\n"
                 f"Port: {cfg['port']} @ {cfg['baudrate']}bps\n"
-                f"VIN={vin:.3f}V  VCAP={vcap:.3f}V  VEXT={vext:.3f}V",
+                f"VIN={vin:.3f}V / {currents[PowerController.CH_VIN]:.3f}A\n"
+                f"VCAP={vcap:.3f}V / {currents[PowerController.CH_VCAP]:.3f}A\n"
+                f"VEXT={vext:.3f}V / {currents[PowerController.CH_VEXT]:.3f}A",
             )
         except Exception as exc:
             messagebox.showerror("Connection Failed", str(exc))
@@ -1127,9 +1182,14 @@ class PowerGuiApp(tk.Tk):
             f"Phase3: VIN -> {cfg['vin_p3']}V\n"
             "Execute phases in order; hold until the next action.\n"
             f"STOP: VIN -> {cfg['vin_p2']}V if above, then VCAP, VIN, VEXT -> 0V.\n"
+            "Outputs turn OFF only after all channels reach 0V.\n"
+            "If power-down fails, check the PSU and retry STOP.\n"
+            "No custom current limit is applied; *RST sets the PSU current limit to MAX.\n"
+            "Software trip: VIN/VCAP >3A, VEXT >1A (best effort; no 100ms guarantee).\n"
+            "Independent hardware short-circuit protection is required.\n"
             "ON/OFF ramp: 1V steps, 1s interval.\n"
             "Stability checks may extend the ramp interval.\n"
-            "Actual voltage sampling: every 1s on all channels.\n\n"
+            "Actual current sampling: every 100ms best effort; voltage every 1s.\n\n"
             "Start manual control session?"
         )
         if not messagebox.askyesno("Confirm", summary):
@@ -1145,14 +1205,16 @@ class PowerGuiApp(tk.Tk):
             PowerController.CH_VCAP: [],
             PowerController.CH_VEXT: [],
         }
-        for label in self.labels.values():
-            label.config(text="Actual -- V")
+        for channel in self.labels:
+            self.card_values[channel] = {"voltage": None, "current": None}
+            self._update_card(channel)
         self._draw()
 
         self.running = True
         self._set_phase_buttons(None)
         self.start_btn.config(state=tk.DISABLED)
         self.stop_btn.config(state=tk.NORMAL)
+        self.stop_btn.config(text="STOP")
         self.test_connection_btn.config(state=tk.DISABLED)
 
         self.worker = PowerWorker(cfg, self.log_q, self.state_q, self.data_q, self.done_q)
@@ -1174,11 +1236,16 @@ class PowerGuiApp(tk.Tk):
         self.worker.phase_q.put(phase)
 
     def _stop(self):
+        if self.worker is None:
+            return
+        retry = self.worker.stop_event.is_set()
         if messagebox.askyesno(
-            "Stop",
-            "Ramp VIN down to 12V if above, then ramp VCAP, VIN and VEXT to 0V in order and turn outputs OFF?",
+            "Retry STOP" if retry else "Stop",
+            "Ramp VIN down to 12V if above, then ramp VCAP, VIN and VEXT to 0V in order before turning outputs OFF?",
         ):
-            if self.worker is not None:
+            if retry:
+                self.worker.retry_powerdown.set()
+            else:
                 self.worker.stop_event.set()
             self._set_phase_buttons(None)
             self.stop_btn.config(state=tk.DISABLED)
@@ -1216,18 +1283,29 @@ class PowerGuiApp(tk.Tk):
                     self._set_phase_buttons(next_phase)
                     continue
 
+                if kind == "powerdown_retry":
+                    self.stop_btn.config(text="RETRY STOP", state=tk.NORMAL)
+                    continue
+
                 if kind == "actual":
                     _, channel, voltage, stamp = item
                     if self.start_time is None:
                         self.start_time = stamp
                     elapsed = stamp - self.start_time
                     self.actual_points[channel].append((elapsed, voltage))
-                    self._update_card(channel, actual=voltage)
+                    self.card_values[channel]["voltage"] = voltage
+                    self._update_card(channel)
 
-                elif kind == "alarm":
+                elif kind == "current":
+                    channel, current = item[1:3]
+                    self.card_values[channel]["current"] = current
+                    self._update_card(channel)
+
+                elif kind in ("alarm", "overcurrent"):
                     _, channel, _, _, _ = item
                     self.banner.config(bg="#b62324")
-                    self.status_label.config(text=f"ALARM {CH_LABEL[channel]}", bg="#b62324")
+                    label = "OVERCURRENT" if kind == "overcurrent" else "ALARM"
+                    self.status_label.config(text=f"{label} {CH_LABEL[channel]}", bg="#b62324")
                     self.clock.config(bg="#b62324")
 
                 dirty = True
@@ -1249,8 +1327,15 @@ class PowerGuiApp(tk.Tk):
 
         self.after(100, self._poll)
 
-    def _update_card(self, channel, actual):
-        self.labels[channel].config(text=f"Actual {actual:.3f} V")
+    def _update_card(self, channel):
+        values = self.card_values[channel]
+        voltage = "--" if values["voltage"] is None else f"{values['voltage']:.3f}"
+        current = "--" if values["current"] is None else f"{values['current']:.3f}"
+        self.labels[channel].config(text=f"V: {voltage} V\nI: {current} A")
+
+    def _on_canvas_resize(self, event):
+        if event.widget is self.canvas:
+            self._draw()
 
     @staticmethod
     def _history_points_for_plot(
